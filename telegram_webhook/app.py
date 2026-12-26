@@ -1,184 +1,264 @@
 import json
 import os
-import boto3
-import urllib.request
+import urllib.error
 import urllib.parse
-from datetime import datetime, timedelta
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import boto3
+from boto3.dynamodb.conditions import Key
 
 # Initialize AWS clients
 dynamodb = boto3.resource('dynamodb')
 bedrock = boto3.client('bedrock-runtime')
 
 # Environment variables
-table_name = os.environ.get('TABLE_NAME', 'ChaplinEvents')
-table = dynamodb.Table(table_name)
+TABLE_NAME = os.environ.get('TABLE_NAME', 'ChaplinEvents')
+table = dynamodb.Table(TABLE_NAME)
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
 TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
+BEDROCK_MODEL_ID = os.environ.get('BEDROCK_MODEL_ID', 'us.amazon.nova-2-lite-v1:0')
 
-def get_recent_history(days=7):
-    """Fetch the last N days of litter box events from DynamoDB."""
-    try:
-        cutoff_date = datetime.utcnow() - timedelta(days=days)
-        cutoff_timestamp = int(cutoff_date.timestamp())
-        
-        # We query by pet_id "chaplin" and timestamp >= cutoff
-        response = table.query(
-            KeyConditionExpression=boto3.dynamodb.conditions.Key('pet_id').eq('chaplin') & 
-                                   boto3.dynamodb.conditions.Key('timestamp').gte(cutoff_timestamp)
+LOCAL_TZ = ZoneInfo('America/Bogota')
+
+
+def fetch_recent_items(days=7):
+    """Fetch the last N days of raw litter box events from DynamoDB (handles pagination)."""
+    cutoff_utc = datetime.now(timezone.utc) - timedelta(days=days)
+    cutoff_timestamp = int(cutoff_utc.timestamp())
+
+    items = []
+    query_kwargs = {
+        'KeyConditionExpression': (
+            Key('pet_id').eq('chaplin') & Key('timestamp').gte(cutoff_timestamp)
         )
-        items = response.get('Items', [])
-        
-        # Sort items chronologically
-        items.sort(key=lambda x: x.get('timestamp', 0))
-        
-        # Format for the LLM to save tokens
-        formatted_history = []
-        for i in items:
-            dt = datetime.fromtimestamp(int(i['timestamp']))
-            # Add UTC-5 adjustment for local time context if needed, but UTC is fine.
-            # Let's adjust to UTC-5 (Bogota/Lima/NY EST) purely for context (I'm in Colombia :D)
-            dt_local = dt - timedelta(hours=5)
-            formatted_history.append({
-                "fecha_hora": dt_local.strftime("%Y-%m-%d %H:%M:%S"),
-                "tipo": i.get('estimated_type', 'unknown'),
-                "duracion_segundos": int(i.get('duration_seconds', 0))
-            })
-            
-        return formatted_history
-    except Exception as e:
-        print(f"Error reading DynamoDB: {e}")
-        return []
+    }
 
-def ask_bedrock_claude(prompt_text):
-    """Send the constructed prompt to Amazon Bedrock Claude 3 Haiku."""
-    try:
-        model_id = "anthropic.claude-3-haiku-20240307-v1:0"
-        
-        payload = {
-            "anthropic_version": "bedrock-2023-05-31",
-            "max_tokens": 512,
-            "temperature": 0.3,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt_text
-                }
-            ]
+    while True:
+        response = table.query(**query_kwargs)
+        items.extend(response.get('Items', []))
+        last_key = response.get('LastEvaluatedKey')
+        if not last_key:
+            break
+        query_kwargs['ExclusiveStartKey'] = last_key
+
+    items.sort(key=lambda x: int(x.get('timestamp', 0)))
+    return items
+
+
+def format_history_and_metrics(items, days=7):
+    """Format events in Colombia local time and precompute exact summary metrics."""
+    now_local = datetime.now(LOCAL_TZ)
+    today_str = now_local.strftime('%Y-%m-%d')
+
+    formatted_history = []
+    visits_today = 0
+    urine_durations = []
+    feces_durations = []
+    last_cleaning_ts = None
+    last_visit_ts = None
+
+    for item in items:
+        ts = int(item['timestamp'])
+        dt_local = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(LOCAL_TZ)
+        event_type = item.get('estimated_type', 'unknown')
+        duration = int(item.get('duration_seconds', 0))
+
+        entry = {
+            'fecha_hora': dt_local.strftime('%Y-%m-%d %H:%M:%S'),
+            'tipo': event_type,
         }
-        
-        response = bedrock.invoke_model(
-            modelId=model_id,
-            contentType="application/json",
-            accept="application/json",
-            body=json.dumps(payload)
+        if event_type != 'limpieza_arenero':
+            entry['duracion_segundos'] = duration
+            last_visit_ts = ts
+            if dt_local.strftime('%Y-%m-%d') == today_str:
+                visits_today += 1
+            if event_type == 'urine':
+                urine_durations.append(duration)
+            elif event_type == 'feces':
+                feces_durations.append(duration)
+        else:
+            last_cleaning_ts = ts
+
+        formatted_history.append(entry)
+
+    visits_since_cleaning = None
+    hours_since_cleaning = None
+    if last_cleaning_ts is not None:
+        visits_since_cleaning = sum(
+            1
+            for item in items
+            if item.get('estimated_type') != 'limpieza_arenero'
+            and int(item['timestamp']) > last_cleaning_ts
         )
-        
-        response_body = json.loads(response.get('body').read())
-        content = response_body.get('content', [])
-        if content:
-            return content[0].get('text', 'No generó respuesta.')
-        return "Lo siento, el modelo no devolvió una respuesta válida."
-        
+        hours_since_cleaning = round(
+            (now_local.timestamp() - last_cleaning_ts) / 3600, 1
+        )
+
+    hours_since_last_visit = (
+        round((now_local.timestamp() - last_visit_ts) / 3600, 1)
+        if last_visit_ts is not None
+        else None
+    )
+
+    total_visits = len(urine_durations) + len(feces_durations)
+    metrics = {
+        'hora_actual_colombia': now_local.strftime('%Y-%m-%d %H:%M:%S'),
+        'ventana_dias': days,
+        'visitas_hoy': visits_today,
+        'total_visitas_ventana': total_visits,
+        'total_orina': len(urine_durations),
+        'total_popo': len(feces_durations),
+        'promedio_visitas_por_dia': round(total_visits / days, 2) if days else 0,
+        'duracion_promedio_orina_seg': (
+            round(sum(urine_durations) / len(urine_durations), 1)
+            if urine_durations
+            else None
+        ),
+        'duracion_promedio_popo_seg': (
+            round(sum(feces_durations) / len(feces_durations), 1)
+            if feces_durations
+            else None
+        ),
+        'horas_desde_ultima_visita': hours_since_last_visit,
+        'visitas_desde_ultima_limpieza': visits_since_cleaning,
+        'horas_desde_ultima_limpieza': hours_since_cleaning,
+    }
+    return formatted_history, metrics
+
+
+def ask_bedrock(system_prompt, user_message):
+    """Send the conversation to Amazon Bedrock using the standardized Converse API."""
+    try:
+        response = bedrock.converse(
+            modelId=BEDROCK_MODEL_ID,
+            system=[{'text': system_prompt}],
+            messages=[
+                {
+                    'role': 'user',
+                    'content': [{'text': user_message}],
+                }
+            ],
+            inferenceConfig={
+                'maxTokens': 512,
+                'temperature': 0.3,
+            },
+        )
+
+        content_blocks = response.get('output', {}).get('message', {}).get('content', [])
+        text_parts = [block['text'] for block in content_blocks if 'text' in block]
+        if text_parts:
+            return '\n'.join(text_parts).strip()
+        return 'Lo siento, el modelo no devolvió una respuesta válida.'
+
     except Exception as e:
-        print(f"Error calling Bedrock: {e}")
-        return f"Error procesando con IA: {str(e)}"
+        print(f'Error calling Bedrock ({BEDROCK_MODEL_ID}): {e}')
+        return f'Error procesando con IA: {str(e)}'
+
 
 def send_telegram_message(chat_id, text):
-    """Send a text message back to the Telegram user."""
+    """Send a text message back to the Telegram user, with plain-text fallback."""
     if not TELEGRAM_BOT_TOKEN:
-        print("Missing TELEGRAM_BOT_TOKEN")
+        print('Missing TELEGRAM_BOT_TOKEN')
         return
-        
-    try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        data = urllib.parse.urlencode({
-            'chat_id': chat_id,
-            'text': text,
-            'parse_mode': 'Markdown'
-        }).encode('utf-8')
-        
+
+    url = f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage'
+
+    def _post(payload_dict):
+        data = urllib.parse.urlencode(payload_dict).encode('utf-8')
         req = urllib.request.Request(url, data=data, method='POST')
-        urllib.request.urlopen(req, timeout=5)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status
+
+    try:
+        _post({'chat_id': chat_id, 'text': text, 'parse_mode': 'Markdown'})
+    except urllib.error.HTTPError as http_err:
+        print(f'Telegram Markdown send failed ({http_err.code}), retrying as plain text')
+        try:
+            _post({'chat_id': chat_id, 'text': text})
+        except Exception as fallback_err:
+            print(f'Error sending plain-text message to Telegram: {fallback_err}')
     except Exception as e:
-        print(f"Error sending to Telegram: {e}")
+        print(f'Error sending to Telegram: {e}')
+
 
 def lambda_handler(event, context):
     try:
         body = event.get('body')
         if not body:
-            return {"statusCode": 200, "body": "OK"}
-            
+            return {'statusCode': 200, 'body': 'OK'}
+
         try:
             update = json.loads(body) if isinstance(body, str) else body
         except Exception:
-            return {"statusCode": 200, "body": "Invalid JSON"}
-            
+            return {'statusCode': 200, 'body': 'Invalid JSON'}
+
         message = update.get('message', {})
         text = message.get('text', '')
         chat_id = message.get('chat', {}).get('id')
-        
+
         # Security: Only answer to the authorized owner
         if str(chat_id) != str(TELEGRAM_CHAT_ID):
-            print(f"Unauthorized chat_id: {chat_id}")
-            return {"statusCode": 200, "body": "Unauthorized Chat ID"}
-            
+            print(f'Unauthorized chat_id: {chat_id}')
+            return {'statusCode': 200, 'body': 'Unauthorized Chat ID'}
+
         if not text:
-            return {"statusCode": 200, "body": "No text"}
-            
+            return {'statusCode': 200, 'body': 'No text'}
+
         # Detectar el comando de limpieza
         if text.strip().lower() == '/arena_limpia':
             try:
-                # Guardar el evento en DynamoDB
-                current_timestamp = int(datetime.utcnow().timestamp())
+                current_timestamp = int(datetime.now(timezone.utc).timestamp())
                 table.put_item(
                     Item={
-                        "pet_id": "chaplin",
-                        "timestamp": current_timestamp,
-                        "estimated_type": "limpieza_arenero"                    }
+                        'pet_id': 'chaplin',
+                        'timestamp': current_timestamp,
+                        'estimated_type': 'limpieza_arenero',
+                    }
                 )
-                send_telegram_message(chat_id, "✅ ¡Recibido! He registrado que acabas de limpiar el arenero de Chaplin.")
-                return {"statusCode": 200, "body": "Clean event logged"}
+                send_telegram_message(
+                    chat_id,
+                    '¡Recibido! He registrado que acabas de limpiar el arenero de Chaplin.',
+                )
+                return {'statusCode': 200, 'body': 'Clean event logged'}
             except Exception as e:
-                print(f"Error logging clean event: {e}")
-                send_telegram_message(chat_id, "❌ Hubo un error al intentar guardar el registro de limpieza en la base de datos.")
-                return {"statusCode": 500, "body": "DynamoDB Error"}
-            
+                print(f'Error logging clean event: {e}')
+                send_telegram_message(
+                    chat_id,
+                    'Hubo un error al intentar guardar el registro de limpieza en la base de datos.',
+                )
+                return {'statusCode': 200, 'body': 'DynamoDB Error handled'}
+
         # --- Flujo normal de Chat con IA ---
-        
-        # 1. Fetch History
-        history = get_recent_history(days=7)
+        try:
+            items = fetch_recent_items(days=7)
+        except Exception as e:
+            print(f'Error reading DynamoDB: {e}')
+            items = []
+
+        history, metrics = format_history_and_metrics(items, days=7)
+        metrics_json = json.dumps(metrics, indent=2, ensure_ascii=False)
         history_json = json.dumps(history, indent=2, ensure_ascii=False)
-        
-        # 2. Construct Prompt for Claude
-        system_context = (
-            "Eres el asistente inteligente de Santiago, experto en gatos, específicamente analizando la salud y "
-            "comportamiento del gato 'Chaplin' basándote en los registros de su arenero inteligente.\n\n"
-            "Aquí están los registros de la última semana (hora local):\n"
-            f"{history_json}\n\n"
-            "Reglas:\n"
-            "1. Responde preguntas basándote ESTRICTAMENTE en estos datos.\n"
-            "2. Si la respuesta requiere matemáticas (ej. promedios de tiempo, digestión), haz el cálculo paso a paso y da el resultado final aproximado.\n"
-            "3. Sé conciso pero amigable. Usa emojis relevantes.\n"
-            "4. Asume que 'urine' es orina y 'feces' es popó.\n"
-            "5. Si ves un evento de tipo 'limpieza_arenero', significa que Santiago limpió manualmente el arenero en ese momento exacto."
+
+        system_prompt = (
+            'Eres el asistente inteligente de Santiago, experto en gatos, especializado en analizar '
+            'la salud y el comportamiento del gato "Chaplin" basándote en los registros de su arenero inteligente.\n\n'
+            f'Resumen precalculado (hora local de Colombia, America/Bogota):\n{metrics_json}\n\n'
+            f'Registros detallados de los últimos 7 días (hora local de Colombia):\n{history_json}\n\n'
+            'Reglas:\n'
+            '1. Responde siempre en español y basándote ESTRICTAMENTE en estos datos.\n'
+            '2. Usa el resumen precalculado para conteos y promedios exactos; si necesitas otro cálculo, hazlo con cuidado a partir de los registros.\n'
+            '3. Sé conciso, claro y amigable. Usa emojis relevantes.\n'
+            '4. Asume que "urine" es orina y "feces" es popó.\n'
+            '5. Un evento de tipo "limpieza_arenero" significa que Santiago limpió el arenero en ese momento.'
         )
-        
-        full_prompt = f"{system_context}\n\nPregunta de Santiago: {text}\nTu respuesta analítica:"
-        
-        # 3. Call LLM
-        ai_response = ask_bedrock_claude(full_prompt)
-        
-        # 4. Reply to Telegram
+
+        ai_response = ask_bedrock(system_prompt, text)
         send_telegram_message(chat_id, ai_response)
-        
-        return {
-            "statusCode": 200,
-            "body": "OK"
-        }
-        
+
+        return {'statusCode': 200, 'body': 'OK'}
+
     except Exception as e:
-        print(f"Webhook Error: {e}")
-        return {
-            "statusCode": 500,
-            "body": "Internal Server Error"
-        }
+        print(f'Webhook Error: {e}')
+        return {'statusCode': 200, 'body': 'Handled internal error'}

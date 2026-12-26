@@ -16,6 +16,10 @@ Parameters:
   TelegramChatId:
     Type: String
     Description: Telegram Chat ID to send notifications to
+  BedrockModelId:
+    Type: String
+    Description: Amazon Bedrock model or inference profile ID used by the Telegram assistant
+    Default: "us.amazon.nova-2-lite-v1:0"
 
 Globals:
   Function:
@@ -88,6 +92,7 @@ Resources:
           TABLE_NAME: !Ref ChaplinEventsTable
           TELEGRAM_BOT_TOKEN: !Ref TelegramBotToken
           TELEGRAM_CHAT_ID: !Ref TelegramChatId
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
       Policies:
         - DynamoDBReadPolicy:
             TableName: !Ref ChaplinEventsTable
