@@ -22,15 +22,16 @@ unsigned long previousMillis = 0;
 unsigned int ledActivations = 0;
 unsigned int activationsUntilCleaning = 0;
 
-// Sistema Antibote (Debouncing del gato moviéndose frente al sensor)
+// Sistema Antibote y margen de flexibilidad (si vuelve a activarse dentro del threshold, es la misma visita)
 bool chaplinIsPresent = false;
 bool chaplinWasPresent = false;
-int missedReadings = 0;             // Cuántas veces el sensor midió "vacío" seguido
-const int MAX_MISSED_READINGS = 5;  // Si mide "vacío" 5 veces seguidas (10 seg), asumimos que salió
+const unsigned long EXIT_GRACE_MS = 20000;  // 20s de flexibilidad antes de dar por terminada la visita
+unsigned long lastSeenMillis = 0;           // Último millis() en el que el sensor detectó a Chaplin
 
 // Variables para medir la duración de la ida al baño
-unsigned long timeEntered = 0;  // Epoch time cuando entró
-unsigned long timeExited = 0;   // Epoch time cuando salió
+unsigned long timeEntered = 0;   // Epoch time cuando entró
+unsigned long lastSeenTime = 0;  // Epoch time de la última detección válida
+unsigned long timeExited = 0;    // Epoch time cuando salió
 
 // --- Configuración NTP (Reloj de Internet) ---
 const char* ntpServer = "pool.ntp.org";
@@ -137,17 +138,15 @@ void loop() {
     long duration = pulseIn(ECHO_PIN, HIGH, 3000000UL);  // Timeout de 3s
     int distance = duration * 0.034 / 2;
 
-    // --- Lógica del Sensor con Debouncing ---
+    // --- Lógica del Sensor con margen de flexibilidad ---
     // Si mide entre 2cm y 30cm, el gato está ahí tapando el sensor
     if (distance > 1 && distance < 30) {
       chaplinIsPresent = true;
-      missedReadings = 0;  // Reseteamos el contador de pérdidas
-    } else {
-      // El sensor no lo vio. Pero no lo marcamos como 'ausente' inmediatamente
-      missedReadings++;
-
-      if (missedReadings >= MAX_MISSED_READINGS) {
-        // Solo si pasaron X intentos seguidos viendo vacío, confirmamos que sí salió
+      lastSeenMillis = currentMillis;
+      lastSeenTime = getCurrentTimestamp();
+    } else if (chaplinIsPresent) {
+      // No lo marcó el sensor, pero esperamos EXIT_GRACE_MS (20s) antes de cerrar la visita
+      if (currentMillis - lastSeenMillis >= EXIT_GRACE_MS) {
         chaplinIsPresent = false;
       }
     }
@@ -156,20 +155,24 @@ void loop() {
 
     // CASO 1: Chaplin acaba de entrar al arenero
     if (chaplinIsPresent && !chaplinWasPresent) {
-      timeEntered = getCurrentTimestamp();  // Guardamos el Epoch Time inicial
+      timeEntered = lastSeenTime;  // Guardamos el Epoch Time inicial
       Serial.println("Chaplin acaba de ENTRAR al baño...");
       digitalWrite(LED_PIN, HIGH);
     }
 
-    // CASO 2: Chaplin sigue adentro
+    // CASO 2: Chaplin sigue adentro (o en ventana de flexibilidad de 20s)
     else if (chaplinIsPresent && chaplinWasPresent) {
-      Serial.println("Chaplin aún está en el baño haciendo...");
+      if (currentMillis == lastSeenMillis) {
+        Serial.println("Chaplin aún está en el baño haciendo...");
+      } else {
+        Serial.println("Sin detección temporal (dentro del margen de 20s)...");
+      }
     }
 
-    // CASO 3: Chaplin acaba de SALIR (Este es el momento de enviar a AWS)
+    // CASO 3: Chaplin acaba de SALIR (superó los 20s sin detección, enviar a AWS)
     else if (!chaplinIsPresent && chaplinWasPresent) {
-      timeExited = getCurrentTimestamp();
-      int durationSeconds = timeExited - timeEntered;
+      timeExited = lastSeenTime;
+      int durationSeconds = (timeExited >= timeEntered) ? (timeExited - timeEntered) : 0;
 
       Serial.println("Chaplin SALIÓ del baño.");
       digitalWrite(LED_PIN, LOW);
